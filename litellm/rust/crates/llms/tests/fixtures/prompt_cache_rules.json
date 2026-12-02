@@ -1,0 +1,133 @@
+{
+  "cases": [
+    {
+      "name": "four breakpoints across tools, system and messages",
+      "doc": "anthropic, bedrock (read 2026-12-02)",
+      "says": "Maximum 4 breakpoints",
+      "request": {
+        "tools": [{"name": "a", "input_schema": {}, "cache_control": {"type": "ephemeral"}}],
+        "system": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral"}}],
+        "messages": [
+          {"role": "user", "content": [{"type": "text", "text": "1", "cache_control": {"type": "ephemeral"}}]},
+          {"role": "user", "content": [{"type": "text", "text": "2", "cache_control": {"type": "ephemeral"}}]}
+        ]
+      },
+      "breaks": []
+    },
+    {
+      "name": "five breakpoints",
+      "doc": "anthropic, bedrock (read 2026-12-02)",
+      "says": "Maximum 4 breakpoints",
+      "request": {
+        "system": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral"}}],
+        "messages": [
+          {"role": "user", "content": [
+            {"type": "text", "text": "1", "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": "2", "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": "3", "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": "4", "cache_control": {"type": "ephemeral"}}
+          ]}
+        ]
+      },
+      "breaks": ["at_most_four_breakpoints"]
+    },
+    {
+      "name": "automatic caching beside four breakpoints",
+      "doc": "anthropic (read 2026-12-02)",
+      "says": "Automatic caching uses one of the four breakpoint slots. Four explicit breakpoints already present returns a 400",
+      "request": {
+        "cache_control": {"type": "ephemeral"},
+        "system": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral"}}],
+        "messages": [
+          {"role": "user", "content": [
+            {"type": "text", "text": "1", "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": "2", "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": "3", "cache_control": {"type": "ephemeral"}}
+          ]},
+          {"role": "assistant", "content": "a"}
+        ]
+      },
+      "breaks": ["at_most_four_breakpoints"]
+    },
+    {
+      "name": "an hour before five minutes",
+      "doc": "anthropic, bedrock (read 2026-12-02)",
+      "says": "a 1-hour cache entry must appear before any 5-minute cache entries",
+      "request": {
+        "system": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "1", "cache_control": {"type": "ephemeral"}}]}]
+      },
+      "breaks": []
+    },
+    {
+      "name": "a system hour after a five minute tool",
+      "doc": "anthropic, bedrock (read 2026-12-02)",
+      "says": "a 1-hour cache entry must appear before any 5-minute cache entries, in the order tools, system, messages",
+      "request": {
+        "tools": [{"name": "a", "input_schema": {}, "cache_control": {"type": "ephemeral", "ttl": "5m"}}],
+        "system": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+        "messages": [{"role": "user", "content": "1"}]
+      },
+      "breaks": ["longer_ttl_first"]
+    },
+    {
+      "name": "a message hour after a five minute system prompt",
+      "doc": "anthropic, bedrock (read 2026-12-02)",
+      "says": "a 1-hour cache entry must appear before any 5-minute cache entries",
+      "request": {
+        "system": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral"}}],
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "1", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]}]
+      },
+      "breaks": ["longer_ttl_first"]
+    },
+    {
+      "name": "automatic caching on a block marked the same",
+      "doc": "anthropic (read 2026-12-02)",
+      "says": "an explicit breakpoint already on the last block with the same ttl is a no-op",
+      "request": {
+        "cache_control": {"type": "ephemeral"},
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "1", "cache_control": {"type": "ephemeral", "ttl": "5m"}}]}]
+      },
+      "breaks": []
+    },
+    {
+      "name": "automatic caching on a block marked for an hour",
+      "doc": "anthropic (read 2026-12-02)",
+      "says": "an explicit breakpoint on the last block with a different ttl returns a 400",
+      "request": {
+        "cache_control": {"type": "ephemeral"},
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "1", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]}]
+      },
+      "breaks": ["automatic_matches_its_block"]
+    },
+    {
+      "name": "automatic caching walks back past thinking",
+      "doc": "anthropic (read 2026-12-02)",
+      "says": "Thinking blocks cannot be directly cached with cache_control. An ineligible last block walks back",
+      "request": {
+        "cache_control": {"type": "ephemeral"},
+        "messages": [
+          {"role": "user", "content": "1"},
+          {"role": "assistant", "content": [
+            {"type": "text", "text": "a", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+            {"type": "thinking", "thinking": "t", "signature": "s"}
+          ]}
+        ]
+      },
+      "breaks": ["automatic_matches_its_block"]
+    },
+    {
+      "name": "an hour of automatic caching after five minutes",
+      "doc": "anthropic (read 2026-12-02)",
+      "says": "a 1-hour cache entry must appear before any 5-minute cache entries, and automatic caching lands on the last block",
+      "request": {
+        "cache_control": {"type": "ephemeral", "ttl": "1h"},
+        "messages": [
+          {"role": "user", "content": [{"type": "text", "text": "1", "cache_control": {"type": "ephemeral"}}]},
+          {"role": "user", "content": "2"}
+        ]
+      },
+      "breaks": ["longer_ttl_first"]
+    }
+  ]
+}
