@@ -14,6 +14,7 @@ use litellm_inference_messages::{
     messages_body, route::Messages,
 };
 use litellm_llms::anthropic::model_capabilities::messages_route_capabilities;
+use litellm_llms::prompt_cache::Points;
 use litellm_llms::vertex_ai::common_utils::supported_regions;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
 use litellm_llms_types::formats::messages::{
@@ -290,6 +291,7 @@ fn call_config(
                     .and_then(Value::as_bool)
             },
         ),
+        cache_points: Points::read(params.cache_control_injection_points.as_ref()),
         vertex: match deployment.provider() {
             VERTEX_AI => VertexShaping {
                 supported_regions: supported_regions(catalog, &params.model),

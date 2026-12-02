@@ -8,6 +8,7 @@ use axum::http::Uri;
 use litellm_config::{LitellmParams, Model, Spelled};
 use litellm_core_utils::get_llm_provider_logic::LlmProviders;
 use litellm_inference::provider::resolve_llm_provider;
+use litellm_llms::prompt_cache::Points;
 use litellm_model_catalog::Catalog;
 use litellm_router_core::{Reached, registry::DeploymentFilter};
 use serde_json::{Map, Value};
@@ -266,7 +267,9 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
         ),
         (
             "cache_control_injection_points",
-            cache_control_injection_points.is_some(),
+            cache_control_injection_points
+                .as_ref()
+                .is_some_and(|points| Points::read(Some(points)).places_on_tools()),
         ),
     ]
     .into_iter()
@@ -517,12 +520,8 @@ mod tests {
     #[rstest]
     #[case::a_typed_param("      max_retries: 2\n", "model_list.litellm_params.max_retries")]
     #[case::a_param_the_router_does_not_read(
-        "      cache_control_injection_points: [{location: message, role: system}]\n",
-        "model_list.litellm_params.cache_control_injection_points"
-    )]
-    #[case::a_null_param_the_router_does_not_read(
-        "      cache_control_injection_points: null\n",
-        "model_list.litellm_params.cache_control_injection_points"
+        "      mock_response: hello\n",
+        "model_list.litellm_params.mock_response"
     )]
     #[case::an_api_base_without_a_scheme(
         "      api_base: api.anthropic.com\n",
