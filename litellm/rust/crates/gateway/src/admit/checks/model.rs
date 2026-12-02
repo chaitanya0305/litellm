@@ -230,6 +230,7 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
         drop_params: _,
         aws_bedrock_project_id: _,
         claude_platform: _,
+        cache_control_injection_points,
         api_key,
         api_base,
         timeout,
@@ -262,6 +263,10 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
         (
             "request_timeout",
             is_no_seconds(extra.get("request_timeout")),
+        ),
+        (
+            "cache_control_injection_points",
+            cache_control_injection_points.is_some(),
         ),
     ]
     .into_iter()
@@ -513,6 +518,10 @@ mod tests {
     #[case::a_typed_param("      max_retries: 2\n", "model_list.litellm_params.max_retries")]
     #[case::a_param_the_router_does_not_read(
         "      cache_control_injection_points: [{location: message, role: system}]\n",
+        "model_list.litellm_params.cache_control_injection_points"
+    )]
+    #[case::a_null_param_the_router_does_not_read(
+        "      cache_control_injection_points: null\n",
         "model_list.litellm_params.cache_control_injection_points"
     )]
     #[case::an_api_base_without_a_scheme(
