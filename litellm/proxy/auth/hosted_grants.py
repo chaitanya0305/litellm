@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Final, Literal, Protocol, TypeAlias
 
+from typing_extensions import assert_never
+
 HOSTED_ACCESS_PREFIX: Final = "litellm_hosted_"
 _ACCESS_TOKEN: Final = re.compile(r"litellm_hosted_[A-Za-z0-9_-]{43}\Z")
+_SCOPES: Final = frozenset({"models:read", "responses:write"})
 
 HostedScope: TypeAlias = Literal["models:read", "responses:write"]
 HostedOperation: TypeAlias = Literal["identity", "models", "responses"]
@@ -25,6 +28,9 @@ HostedRefusalReason: TypeAlias = Literal[
     "route_not_allowed",
     "model_not_allowed",
     "policy_unavailable",
+    "invalid_admission",
+    "attempt_consumed",
+    "target_changed",
 ]
 
 
@@ -46,12 +52,20 @@ class HostedAccess:
     token_id: str
     binding: HostedBinding
     expires_at: datetime
-    scopes: frozenset[HostedScope]
+    scopes: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
+class HostedTarget:
+    model_id: str
+    deployment_id: str
+    configuration_revision: str
+    profile: str
 
 
 @dataclass(frozen=True, slots=True)
 class HostedGrantState:
-    """A writer-database read, with model IDs expanded by the existing policy evaluator."""
+    """Current policy input. The production reader must use the writer database."""
 
     access: HostedAccess
     token_hash: str
@@ -62,35 +76,74 @@ class HostedGrantState:
     team_enabled: bool
     is_member: bool
     revoked: bool
-    client_scopes: frozenset[HostedScope]
-    consented_scopes: frozenset[HostedScope]
-    current_scopes: frozenset[HostedScope]
-    model_ids: frozenset[str]
+    client_scopes: frozenset[str]
+    consented_scopes: frozenset[str]
+    current_scopes: frozenset[str]
+    targets: frozenset[HostedTarget]
 
 
 @dataclass(frozen=True, slots=True)
 class HostedRefusal:
     reason: HostedRefusalReason
 
+    @property
+    def status_code(self) -> Literal[401, 403, 503]:
+        match self.reason:
+            case "invalid_token" | "invalid_binding" | "expired" | "revoked" | "client_disabled" | "subject_disabled":
+                return 401
+            case (
+                "team_unavailable" | "not_a_member" | "insufficient_scope" | "route_not_allowed"
+                | "model_not_allowed" | "invalid_admission" | "attempt_consumed" | "target_changed"
+            ):
+                return 403
+            case "policy_unavailable":
+                return 503
+        assert_never(self.reason)
+
 
 @dataclass(frozen=True, slots=True)
-class HostedGrantContext:
-    """An admitted reference, never a bearer token or an authorization cache."""
+class HostedAdmission:
+    """Nonsecret request-local view. Only the issuing request can consume it."""
 
     access: HostedAccess
-    operation: HostedOperation
-    model_id: str | None
+    target: HostedTarget
+
+
+@dataclass(frozen=True, slots=True)
+class HostedCatalog:
+    access: HostedAccess
+    models: tuple[HostedTarget, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class HostedIdentity:
+    access: HostedAccess
+
+
+@dataclass(frozen=True, slots=True)
+class HostedRelease:
+    access: HostedAccess
+    target: HostedTarget
 
 
 HostedStateResult: TypeAlias = HostedGrantState | HostedRefusal
-HostedResult: TypeAlias = HostedGrantContext | HostedRefusal
+HostedResult: TypeAlias = HostedAdmission | HostedCatalog | HostedIdentity | HostedRefusal
 HostedClock: TypeAlias = Callable[[], datetime]
 
 
 class HostedStateReader(Protocol):
-    async def by_hash(self, token_hash: str) -> HostedStateResult: ...
+    async def read_current_by_hash(self, token_hash: str) -> HostedStateResult: ...
 
-    async def by_id(self, token_id: str) -> HostedStateResult: ...
+    async def read_current_by_id(self, token_id: str) -> HostedStateResult: ...
+
+
+async def _read_current(
+    read: Callable[[str], Awaitable[HostedStateResult]], identifier: str
+) -> HostedStateResult:
+    try:
+        return await read(identifier)
+    except Exception:  # noqa: BLE001  # Fail closed at the policy I/O boundary without exposing exception secrets.
+        return HostedRefusal("policy_unavailable")
 
 
 def hosted_operation(method: str, path: str) -> HostedOperation | None:
@@ -108,7 +161,7 @@ def hosted_operation(method: str, path: str) -> HostedOperation | None:
 def hosted_token_hash(token: str) -> str | None:
     if _ACCESS_TOKEN.fullmatch(token) is None:
         return None
-    return hashlib.sha256(token.encode("ascii")).hexdigest()
+    return hashlib.sha256(b"hosted-access\0" + token.encode("ascii")).hexdigest()
 
 
 def _aware(value: datetime) -> bool:
@@ -161,6 +214,11 @@ def _binding_refusal(
 
 
 def _scope_refusal(state: HostedGrantState, operation: HostedOperation) -> HostedRefusal | None:
+    if any(
+        not scopes <= _SCOPES
+        for scopes in (state.access.scopes, state.client_scopes, state.consented_scopes, state.current_scopes)
+    ):
+        return HostedRefusal("insufficient_scope")
     effective: Final = (
         state.access.scopes & state.client_scopes & state.consented_scopes & state.current_scopes
     )
@@ -180,9 +238,8 @@ def _evaluate(
     issuer: str,
     resource: str,
     operation: HostedOperation,
-    model_id: str | None,
     now: datetime,
-) -> HostedResult:
+) -> HostedRefusal | None:
     binding_refusal: Final = _binding_refusal(state, expected, issuer, resource)
     if binding_refusal is not None:
         return binding_refusal
@@ -193,58 +250,96 @@ def _evaluate(
     scope_refusal: Final = _scope_refusal(state, operation)
     if scope_refusal is not None:
         return scope_refusal
-    if operation == "responses" and (not model_id or model_id not in state.model_ids):
-        return HostedRefusal("model_not_allowed")
-    return HostedGrantContext(access=state.access, operation=operation, model_id=model_id)
+    if any(
+        not all((target.model_id, target.deployment_id, target.configuration_revision, target.profile))
+        for target in state.targets
+    ):
+        return HostedRefusal("policy_unavailable")
+    if len(frozenset(target.model_id for target in state.targets)) != len(state.targets):
+        return HostedRefusal("policy_unavailable")
+    return None
 
 
 @dataclass(frozen=True, slots=True)
 class HostedGrantAuthorizer:
-    """Both gates read current state. The reader must never return positive cached policy."""
-
     issuer: str
     resource: str
     reader: HostedStateReader
     clock: HostedClock
 
+    def for_request(self, request: object) -> HostedRequest:
+        return HostedRequest(self, request)
+
+
+class HostedRequest:
+    __slots__ = ("__admission", "__authorizer", "__consumed", "__request", "__started")
+
+    def __init__(self, authorizer: HostedGrantAuthorizer, request: object) -> None:
+        self.__authorizer = authorizer
+        self.__request = request
+        self.__started = False
+        self.__admission: HostedAdmission | None = None
+        self.__consumed = False
+
     async def authorize(self, token: str, method: str, path: str, model_id: str | None = None) -> HostedResult:
+        if self.__started:
+            return HostedRefusal("invalid_admission")
+        self.__started = True
         token_hash: Final = hosted_token_hash(token)
         if token_hash is None:
             return HostedRefusal("invalid_token")
         operation: Final = hosted_operation(method, path)
         if operation is None:
             return HostedRefusal("route_not_allowed")
-        state: Final = await self.reader.by_hash(token_hash)
+        state: Final = await _read_current(self.__authorizer.reader.read_current_by_hash, token_hash)
         if isinstance(state, HostedRefusal):
             return state
         if state.token_hash != token_hash:
             return HostedRefusal("invalid_token")
-        return _evaluate(
+        refusal: Final = _evaluate(
             state,
             expected=None,
-            issuer=self.issuer,
-            resource=self.resource,
+            issuer=self.__authorizer.issuer,
+            resource=self.__authorizer.resource,
             operation=operation,
-            model_id=model_id,
-            now=self.clock(),
+            now=self.__authorizer.clock(),
         )
-
-    async def release(self, context: HostedGrantContext | None, model_id: str) -> HostedResult:
-        if context is None:
-            return HostedRefusal("invalid_binding")
-        if context.operation != "responses":
-            return HostedRefusal("route_not_allowed")
-        if model_id != context.model_id:
+        if refusal is not None:
+            return refusal
+        if operation == "models":
+            return HostedCatalog(state.access, tuple(sorted(state.targets, key=lambda target: target.model_id)))
+        if operation == "identity":
+            return HostedIdentity(state.access)
+        target: Final = next((target for target in state.targets if target.model_id == model_id), None)
+        if target is None:
             return HostedRefusal("model_not_allowed")
-        state: Final = await self.reader.by_id(context.access.token_id)
+        admission: Final = HostedAdmission(state.access, target)
+        self.__admission = admission
+        return admission
+
+    async def release(
+        self, admission: HostedResult | None, *, request: object, target: HostedTarget
+    ) -> HostedRelease | HostedRefusal:
+        if not isinstance(admission, HostedAdmission) or admission is not self.__admission or request is not self.__request:
+            return HostedRefusal("invalid_admission")
+        if self.__consumed:
+            return HostedRefusal("attempt_consumed")
+        self.__consumed = True
+        if target != admission.target:
+            return HostedRefusal("target_changed")
+        state: Final = await _read_current(self.__authorizer.reader.read_current_by_id, admission.access.token_id)
         if isinstance(state, HostedRefusal):
             return state
-        return _evaluate(
+        refusal: Final = _evaluate(
             state,
-            expected=context.access,
-            issuer=self.issuer,
-            resource=self.resource,
-            operation=context.operation,
-            model_id=model_id,
-            now=self.clock(),
+            expected=admission.access,
+            issuer=self.__authorizer.issuer,
+            resource=self.__authorizer.resource,
+            operation="responses",
+            now=self.__authorizer.clock(),
         )
+        if refusal is not None:
+            return refusal
+        if target not in state.targets:
+            return HostedRefusal("target_changed")
+        return HostedRelease(state.access, target)

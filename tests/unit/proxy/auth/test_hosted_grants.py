@@ -8,14 +8,19 @@ import pytest
 from litellm.proxy.auth.hosted_grants import (
     HOSTED_ACCESS_PREFIX,
     HostedAccess,
+    HostedAdmission,
     HostedBinding,
+    HostedCatalog,
     HostedGrantAuthorizer,
-    HostedGrantContext,
     HostedGrantState,
+    HostedIdentity,
     HostedRefusal,
     HostedRefusalReason,
+    HostedRelease,
+    HostedRequest,
     HostedScope,
     HostedStateResult,
+    HostedTarget,
     hosted_token_hash,
 )
 
@@ -24,6 +29,8 @@ ISSUER: Final = "https://gateway.example.test"
 RESOURCE: Final = ISSUER + "/v1"
 TOKEN: Final = HOSTED_ACCESS_PREFIX + "a" * 43
 MODEL: Final = "opaque-gateway-model"
+TARGET: Final = HostedTarget(MODEL, "deployment-1", "revision-1", "responses-v1")
+REQUEST: Final = object()
 BINDING: Final = HostedBinding(
     issuer=ISSUER,
     resource=RESOURCE,
@@ -59,7 +66,7 @@ def _state() -> HostedGrantState:
         client_scopes=SCOPES,
         consented_scopes=SCOPES,
         current_scopes=SCOPES,
-        model_ids=frozenset({MODEL}),
+        targets=frozenset({TARGET}),
     )
 
 
@@ -69,13 +76,14 @@ class CurrentPolicy:
         self.now = NOW
         self.read_duration = read_duration
 
-    async def by_hash(self, token_hash: str) -> HostedStateResult:
+    async def read_current_by_hash(self, token_hash: str) -> HostedStateResult:
         self.now = self.now + self.read_duration
         if isinstance(self.state, HostedGrantState) and self.state.token_hash != token_hash:
             return HostedRefusal("invalid_token")
         return self.state
 
-    async def by_id(self, token_id: str) -> HostedStateResult:
+    async def read_current_by_id(self, token_id: str) -> HostedStateResult:
+        await asyncio.sleep(0)
         self.now = self.now + self.read_duration
         if isinstance(self.state, HostedGrantState) and self.state.access.token_id != token_id:
             return HostedRefusal("invalid_token")
@@ -84,8 +92,8 @@ class CurrentPolicy:
     def clock(self) -> datetime:
         return self.now
 
-    def authorizer(self) -> HostedGrantAuthorizer:
-        return HostedGrantAuthorizer(ISSUER, RESOURCE, self, self.clock)
+    def authorizer(self, request: object = REQUEST) -> HostedRequest:
+        return HostedGrantAuthorizer(ISSUER, RESOURCE, self, self.clock).for_request(request)
 
 
 @pytest.mark.asyncio
@@ -93,9 +101,9 @@ async def test_admission_and_release_preserve_identity_team_and_payer_without_be
     state: Final = _state()
     authorizer: Final = CurrentPolicy(state).authorizer()
     context: Final = await authorizer.authorize(TOKEN, "POST", "/v1/responses", MODEL)
-    assert context == HostedGrantContext(state.access, "responses", MODEL)
-    assert isinstance(context, HostedGrantContext)
-    assert await authorizer.release(context, MODEL) == context
+    assert context == HostedAdmission(state.access, TARGET)
+    assert isinstance(context, HostedAdmission)
+    assert await authorizer.release(context, request=REQUEST, target=TARGET) == HostedRelease(context.access, TARGET)
     assert TOKEN not in repr(context)
     assert state.token_hash not in repr(context)
 
@@ -134,9 +142,9 @@ async def test_other_credential_formats_cannot_enter_hosted_authorization(token:
 @pytest.mark.asyncio
 async def test_empty_scope_intersection_denies_identity_and_inference(field: str) -> None:
     state: Final = replace(_state(), **{field: frozenset()})
-    authorizer: Final = CurrentPolicy(state).authorizer()
-    assert await authorizer.authorize(TOKEN, "GET", "/hosted/oauth/identity") == HostedRefusal("insufficient_scope")
-    assert await authorizer.authorize(TOKEN, "POST", "/v1/responses", MODEL) == HostedRefusal("insufficient_scope")
+    policy: Final = CurrentPolicy(state)
+    assert await policy.authorizer().authorize(TOKEN, "GET", "/hosted/oauth/identity") == HostedRefusal("insufficient_scope")
+    assert await policy.authorizer().authorize(TOKEN, "POST", "/v1/responses", MODEL) == HostedRefusal("insufficient_scope")
 
 
 @pytest.mark.parametrize(
@@ -147,7 +155,7 @@ async def test_empty_scope_intersection_denies_identity_and_inference(field: str
         (replace(_state(), subject_enabled=False), "subject_disabled"),
         (replace(_state(), team_enabled=False), "team_unavailable"),
         (replace(_state(), is_member=False), "not_a_member"),
-        (replace(_state(), model_ids=frozenset()), "model_not_allowed"),
+        (replace(_state(), targets=frozenset()), "target_changed"),
         (replace(_state(), current_scopes=frozenset({"models:read"})), "insufficient_scope"),
         (HostedRefusal("policy_unavailable"), "policy_unavailable"),
     ),
@@ -159,9 +167,9 @@ async def test_policy_changes_between_admission_and_release_deny(
     policy: Final = CurrentPolicy(_state())
     authorizer: Final = policy.authorizer()
     context: Final = await authorizer.authorize(TOKEN, "POST", "/v1/responses", MODEL)
-    assert isinstance(context, HostedGrantContext)
+    assert isinstance(context, HostedAdmission)
     policy.state = state
-    assert await authorizer.release(context, MODEL) == HostedRefusal(reason)
+    assert await authorizer.release(context, request=REQUEST, target=TARGET) == HostedRefusal(reason)
 
 
 @pytest.mark.parametrize(
@@ -184,20 +192,22 @@ async def test_changed_binding_cannot_retarget_admitted_work(binding: HostedBind
     policy: Final = CurrentPolicy(_state())
     authorizer: Final = policy.authorizer()
     context: Final = await authorizer.authorize(TOKEN, "POST", "/v1/responses", MODEL)
-    assert isinstance(context, HostedGrantContext)
+    assert isinstance(context, HostedAdmission)
     policy.state = replace(_state(), binding=binding)
-    assert await authorizer.release(context, MODEL) == HostedRefusal("invalid_binding")
+    assert await authorizer.release(context, request=REQUEST, target=TARGET) == HostedRefusal("invalid_binding")
 
 
 @pytest.mark.asyncio
 async def test_newly_authorized_model_is_usable_without_recreating_authorizer() -> None:
-    policy: Final = CurrentPolicy(replace(_state(), model_ids=frozenset()))
-    authorizer: Final = policy.authorizer()
-    assert await authorizer.authorize(TOKEN, "POST", "/v1/responses", MODEL) == HostedRefusal("model_not_allowed")
+    policy: Final = CurrentPolicy(replace(_state(), targets=frozenset()))
+    authorizer: Final = HostedGrantAuthorizer(ISSUER, RESOURCE, policy, policy.clock)
+    before: Final = authorizer.for_request(REQUEST)
+    assert await before.authorize(TOKEN, "POST", "/v1/responses", MODEL) == HostedRefusal("model_not_allowed")
     policy.state = _state()
-    context: Final = await authorizer.authorize(TOKEN, "POST", "/v1/responses", MODEL)
-    assert isinstance(context, HostedGrantContext)
-    assert await authorizer.release(context, MODEL) == context
+    after: Final = authorizer.for_request(REQUEST)
+    context: Final = await after.authorize(TOKEN, "POST", "/v1/responses", MODEL)
+    assert isinstance(context, HostedAdmission)
+    assert await after.release(context, request=REQUEST, target=TARGET) == HostedRelease(context.access, TARGET)
 
 
 @pytest.mark.asyncio
@@ -205,32 +215,45 @@ async def test_release_checks_expiry_after_policy_lookup() -> None:
     policy: Final = CurrentPolicy(_state())
     authorizer: Final = policy.authorizer()
     context: Final = await authorizer.authorize(TOKEN, "POST", "/v1/responses", MODEL)
-    assert isinstance(context, HostedGrantContext)
+    assert isinstance(context, HostedAdmission)
     policy.now = NOW + timedelta(seconds=120)
-    assert await authorizer.release(context, MODEL) == HostedRefusal("expired")
+    assert await authorizer.release(context, request=REQUEST, target=TARGET) == HostedRefusal("expired")
 
 
 @pytest.mark.asyncio
-async def test_release_rejects_missing_context_and_model_substitution() -> None:
-    state: Final = replace(_state(), model_ids=frozenset({MODEL, "another-allowed-model"}))
+async def test_release_rejects_missing_context() -> None:
+    authorizer: Final = CurrentPolicy(_state()).authorizer()
+    assert await authorizer.release(None, request=REQUEST, target=TARGET) == HostedRefusal("invalid_admission")
+
+
+@pytest.mark.parametrize(
+    "target",
+    (
+        replace(TARGET, model_id="another-allowed-model"),
+        replace(TARGET, deployment_id="different-deployment"),
+        replace(TARGET, configuration_revision="different-revision"),
+        replace(TARGET, profile="different-profile"),
+    ),
+)
+@pytest.mark.asyncio
+async def test_release_rejects_model_or_physical_target_substitution(target: HostedTarget) -> None:
+    state: Final = replace(_state(), targets=frozenset({TARGET, replace(TARGET, model_id="another-allowed-model")}))
     authorizer: Final = CurrentPolicy(state).authorizer()
     context: Final = await authorizer.authorize(TOKEN, "POST", "/v1/responses", MODEL)
-    assert isinstance(context, HostedGrantContext)
-    assert await authorizer.release(None, MODEL) == HostedRefusal("invalid_binding")
-    assert await authorizer.release(context, "unadmitted-model") == HostedRefusal("model_not_allowed")
-    assert await authorizer.release(context, "another-allowed-model") == HostedRefusal("model_not_allowed")
+    assert isinstance(context, HostedAdmission)
+    assert await authorizer.release(context, request=REQUEST, target=target) == HostedRefusal("target_changed")
 
 
 @pytest.mark.asyncio
 async def test_discovery_authorization_cannot_release_inference() -> None:
     authorizer: Final = CurrentPolicy(_state()).authorizer()
     context: Final = await authorizer.authorize(TOKEN, "GET", "/v1/models")
-    assert isinstance(context, HostedGrantContext)
-    assert await authorizer.release(context, MODEL) == HostedRefusal("route_not_allowed")
+    assert context == HostedCatalog(_state().access, (TARGET,))
+    assert await authorizer.release(context, request=REQUEST, target=TARGET) == HostedRefusal("invalid_admission")
 
 
 @pytest.mark.asyncio
-async def test_warmed_authorizers_cannot_keep_a_revoked_grant() -> None:
+async def test_independent_admissions_recheck_revocation_before_release() -> None:
     policy: Final = CurrentPolicy(_state())
     first: Final = policy.authorizer()
     second: Final = policy.authorizer()
@@ -239,10 +262,10 @@ async def test_warmed_authorizers_cannot_keep_a_revoked_grant() -> None:
         second.authorize(TOKEN, "POST", "/v1/responses", MODEL),
     )
     left, right = contexts
-    assert isinstance(left, HostedGrantContext)
-    assert isinstance(right, HostedGrantContext)
+    assert isinstance(left, HostedAdmission)
+    assert isinstance(right, HostedAdmission)
     policy.state = replace(_state(), revoked=True)
-    assert await asyncio.gather(first.release(left, MODEL), second.release(right, MODEL)) == [
+    assert await asyncio.gather(first.release(left, request=REQUEST, target=TARGET), second.release(right, request=REQUEST, target=TARGET)) == [
         HostedRefusal("revoked"),
         HostedRefusal("revoked"),
     ]
@@ -280,7 +303,147 @@ async def test_reissued_token_record_cannot_replace_an_admitted_binding() -> Non
     policy: Final = CurrentPolicy(_state())
     authorizer: Final = policy.authorizer()
     context: Final = await authorizer.authorize(TOKEN, "POST", "/v1/responses", MODEL)
-    assert isinstance(context, HostedGrantContext)
+    assert isinstance(context, HostedAdmission)
     other_binding: Final = replace(BINDING, grant_id="other-grant")
     policy.state = replace(_state(), binding=other_binding, access=replace(_state().access, binding=other_binding))
-    assert await authorizer.release(context, MODEL) == HostedRefusal("invalid_binding")
+    assert await authorizer.release(context, request=REQUEST, target=TARGET) == HostedRefusal("invalid_binding")
+
+
+@pytest.mark.asyncio
+async def test_equal_forged_admission_cannot_release_inference() -> None:
+    authorizer: Final = CurrentPolicy(_state()).authorizer()
+    context: Final = await authorizer.authorize(TOKEN, "POST", "/v1/responses", MODEL)
+    assert isinstance(context, HostedAdmission)
+    assert await authorizer.release(replace(context), request=REQUEST, target=TARGET) == HostedRefusal("invalid_admission")
+    assert await authorizer.release(context, request=REQUEST, target=TARGET) == HostedRelease(context.access, TARGET)
+
+
+@pytest.mark.asyncio
+async def test_admission_cannot_cross_request_boundaries() -> None:
+    policy: Final = CurrentPolicy(_state())
+    first_request: Final = object()
+    second_request: Final = object()
+    first: Final = policy.authorizer(first_request)
+    second: Final = policy.authorizer(second_request)
+    context: Final = await first.authorize(TOKEN, "POST", "/v1/responses", MODEL)
+    assert isinstance(context, HostedAdmission)
+    assert await first.release(context, request=second_request, target=TARGET) == HostedRefusal("invalid_admission")
+    assert await second.release(context, request=second_request, target=TARGET) == HostedRefusal("invalid_admission")
+
+
+@pytest.mark.asyncio
+async def test_concurrent_releases_authorize_only_one_attempt() -> None:
+    authorizer: Final = CurrentPolicy(_state()).authorizer()
+    context: Final = await authorizer.authorize(TOKEN, "POST", "/v1/responses", MODEL)
+    assert isinstance(context, HostedAdmission)
+    assert await asyncio.gather(
+        authorizer.release(context, request=REQUEST, target=TARGET),
+        authorizer.release(context, request=REQUEST, target=TARGET),
+    ) == [HostedRelease(context.access, TARGET), HostedRefusal("attempt_consumed")]
+
+
+@pytest.mark.asyncio
+async def test_failed_release_cannot_be_retried_after_policy_recovers() -> None:
+    policy: Final = CurrentPolicy(_state())
+    authorizer: Final = policy.authorizer()
+    context: Final = await authorizer.authorize(TOKEN, "POST", "/v1/responses", MODEL)
+    policy.state = HostedRefusal("policy_unavailable")
+    assert await authorizer.release(context, request=REQUEST, target=TARGET) == HostedRefusal("policy_unavailable")
+    policy.state = _state()
+    assert await authorizer.release(context, request=REQUEST, target=TARGET) == HostedRefusal("attempt_consumed")
+
+
+@pytest.mark.asyncio
+async def test_model_catalog_is_current_and_empty_when_no_targets_are_eligible() -> None:
+    policy: Final = CurrentPolicy(_state())
+    assert await policy.authorizer().authorize(TOKEN, "GET", "/v1/models") == HostedCatalog(_state().access, (TARGET,))
+    policy.state = replace(_state(), targets=frozenset())
+    assert await policy.authorizer().authorize(TOKEN, "GET", "/v1/models") == HostedCatalog(_state().access, ())
+
+
+@pytest.mark.parametrize(
+    "targets",
+    (
+        frozenset({TARGET, replace(TARGET, deployment_id="second-deployment")}),
+        frozenset({replace(TARGET, configuration_revision="")}),
+    ),
+)
+@pytest.mark.asyncio
+async def test_catalog_cannot_advertise_ambiguous_or_unpinned_targets(targets: frozenset[HostedTarget]) -> None:
+    policy: Final = CurrentPolicy(replace(_state(), targets=targets))
+    assert await policy.authorizer().authorize(TOKEN, "GET", "/v1/models") == HostedRefusal("policy_unavailable")
+
+
+@pytest.mark.asyncio
+async def test_same_model_remapped_after_admission_cannot_release() -> None:
+    policy: Final = CurrentPolicy(_state())
+    authorizer: Final = policy.authorizer()
+    context: Final = await authorizer.authorize(TOKEN, "POST", "/v1/responses", MODEL)
+    policy.state = replace(_state(), targets=frozenset({replace(TARGET, deployment_id="remapped-deployment")}))
+    assert await authorizer.release(context, request=REQUEST, target=TARGET) == HostedRefusal("target_changed")
+
+
+@pytest.mark.parametrize("field", ("access", "client_scopes", "consented_scopes", "current_scopes"))
+@pytest.mark.asyncio
+async def test_unknown_stored_scopes_do_not_authorize_identity(field: str) -> None:
+    unknown: Final = SCOPES | {"admin"}
+    state: Final = (
+        replace(_state(), access=replace(_state().access, scopes=unknown))
+        if field == "access" else replace(_state(), **{field: unknown})
+    )
+    authorizer: Final = CurrentPolicy(state).authorizer()
+    assert await authorizer.authorize(TOKEN, "GET", "/hosted/oauth/identity") == HostedRefusal("insufficient_scope")
+
+
+class FailingReader:
+    def __init__(self, error: Exception | asyncio.CancelledError, admission_succeeds: bool) -> None:
+        self.error = error
+        self.admission_succeeds = admission_succeeds
+
+    async def read_current_by_hash(self, token_hash: str) -> HostedStateResult:
+        if self.admission_succeeds:
+            return _state()
+        raise self.error
+
+    async def read_current_by_id(self, token_id: str) -> HostedStateResult:
+        raise self.error
+
+
+@pytest.mark.parametrize("at_release", (False, True))
+@pytest.mark.asyncio
+async def test_reader_failure_returns_unavailable_without_another_authentication_lane(at_release: bool) -> None:
+    reader: Final = FailingReader(ConnectionError("database unavailable"), at_release)
+    authorizer: Final = HostedGrantAuthorizer(ISSUER, RESOURCE, reader, lambda: NOW).for_request(REQUEST)
+    admission: Final = await authorizer.authorize(TOKEN, "POST", "/v1/responses", MODEL)
+    result: Final = (
+        await authorizer.release(admission, request=REQUEST, target=TARGET) if at_release else admission
+    )
+    assert result == HostedRefusal("policy_unavailable")
+    assert isinstance(result, HostedRefusal)
+    assert result.status_code == 503
+
+
+@pytest.mark.parametrize("at_release", (False, True))
+@pytest.mark.asyncio
+async def test_reader_cancellation_propagates(at_release: bool) -> None:
+    reader: Final = FailingReader(asyncio.CancelledError(), at_release)
+    authorizer: Final = HostedGrantAuthorizer(ISSUER, RESOURCE, reader, lambda: NOW).for_request(REQUEST)
+    with pytest.raises(asyncio.CancelledError):
+        admission: Final = await authorizer.authorize(TOKEN, "POST", "/v1/responses", MODEL)
+        if at_release:
+            await authorizer.release(admission, request=REQUEST, target=TARGET)
+
+
+@pytest.mark.asyncio
+async def test_identity_is_nonsecret_and_cannot_admit_a_second_operation() -> None:
+    authorizer: Final = CurrentPolicy(_state()).authorizer()
+    assert await authorizer.authorize(TOKEN, "GET", "/hosted/oauth/identity") == HostedIdentity(_state().access)
+    assert await authorizer.authorize(TOKEN, "POST", "/v1/responses", MODEL) == HostedRefusal("invalid_admission")
+
+
+@pytest.mark.parametrize(
+    ("reason", "status"),
+    (("revoked", 401), ("invalid_token", 401), ("model_not_allowed", 403), ("policy_unavailable", 503)),
+)
+def test_refusals_distinguish_authentication_policy_and_availability(reason: HostedRefusalReason, status: int) -> None:
+    assert HostedRefusal(reason).status_code == status
